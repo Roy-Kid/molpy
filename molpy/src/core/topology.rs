@@ -6,7 +6,9 @@ use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+use crate::array::ArrayArg2;
 use crate::core::frame::PyFrame;
+use crate::core::simbox::PyBox;
 
 /// Index-only bond graph: atoms are the indices ``0..n_atoms``, bonds index
 /// pairs. Angles, dihedrals and impropers are derived from the bonds.
@@ -198,6 +200,55 @@ impl PyTopology {
     ) -> PyResult<Bound<'py, PyArray1<i64>>> {
         self.check_atom(source)?;
         Ok(self.inner.distances(source).into_pyarray(py))
+    }
+
+    /// The atoms on ``j``'s side of the bond ``i``–``j``: every atom reached
+    /// from ``j`` without crossing that bond, ``j`` included, ascending, as a
+    /// ``uint64`` array — the part of a molecule a torsion about the bond
+    /// carries along.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     ``i`` or ``j`` is not an atom, they are not bonded, or the bond is
+    ///     in a ring (no side exists).
+    fn side<'py>(
+        &self,
+        py: Python<'py>,
+        i: usize,
+        j: usize,
+    ) -> PyResult<Bound<'py, PyArray1<u64>>> {
+        let side = self
+            .inner
+            .side(i, j)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(side
+            .into_iter()
+            .map(|a| a as u64)
+            .collect::<Vec<_>>()
+            .into_pyarray(py))
+    }
+
+    /// ``xyz`` (``(n_atoms, 3)``, Å) with every bonded molecule whole: each
+    /// connected component walked from its first atom, every neighbour placed
+    /// at the minimum image of the atom it was reached from, so no bond spans
+    /// the cell. Unbonded atoms keep their positions; the result is
+    /// continuous, not wrapped.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     ``xyz`` is not ``(n_atoms, 3)``.
+    fn make_whole<'py>(
+        &self,
+        py: Python<'py>,
+        simbox: PyRef<'_, PyBox>,
+        xyz: ArrayArg2<'_, f64>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        self.inner
+            .make_whole(&simbox.inner, xyz.as_array())
+            .map(|out| out.into_pyarray(py))
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// Append ``n`` unbonded atoms, indexed after the existing ones.

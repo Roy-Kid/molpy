@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::core::MolRsError;
 use crate::core::schema::block_names::{ATOMS, BONDS};
-use crate::core::{Block, Frame, keys};
-use crate::op::Idx;
+use crate::core::{Block, Frame, SimBox, keys};
+use crate::op::{Fnx3, Fnx3View, Idx};
 
 /// Why [`Topology::from_frame`] could not read a frame's bond graph.
 ///
@@ -468,6 +468,99 @@ impl Topology {
             .iter()
             .max()
             .map_or(0, |&m| (m + 1) as usize)
+    }
+
+    /// The atoms on `j`'s side of the bond `i`–`j`: every atom reached from
+    /// `j` without crossing that bond, `j` included, in ascending order.
+    ///
+    /// The part of a molecule a torsion about `i`–`j` carries along: turning
+    /// these atoms about the bond axis changes every dihedral through the bond
+    /// and no other internal coordinate.
+    ///
+    /// # Errors
+    ///
+    /// [`MolRsError::Validation`] if `i` or `j` is not an atom, the two are not
+    /// bonded, or the bond lies in a ring (the walk from `j` comes back to
+    /// `i`), where no side exists.
+    pub fn side(&self, i: usize, j: usize) -> Result<Vec<usize>, MolRsError> {
+        if i >= self.n || j >= self.n {
+            return Err(MolRsError::validation(format!(
+                "bond {i}-{j} names an atom outside 0..{}",
+                self.n
+            )));
+        }
+        if !self.are_bonded(i, j) {
+            return Err(MolRsError::validation(format!(
+                "atoms {i} and {j} are not bonded"
+            )));
+        }
+        let mut seen = vec![false; self.n];
+        seen[j] = true;
+        let mut stack = vec![j];
+        while let Some(current) = stack.pop() {
+            for &next in &self.adj[current] {
+                if current == j && next == i {
+                    continue;
+                }
+                if next == i {
+                    return Err(MolRsError::validation(format!(
+                        "bond {i}-{j} lies in a ring and has no side"
+                    )));
+                }
+                if !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        Ok((0..self.n).filter(|&a| seen[a]).collect())
+    }
+
+    /// `xyz` with every bonded molecule whole: each connected component is
+    /// walked from its first atom and every bonded neighbour placed at the
+    /// minimum image of the atom it was reached from, so no bond spans the
+    /// cell. Unbonded atoms keep their positions.
+    ///
+    /// Bonds must be shorter than half the cell, as minimum imaging needs;
+    /// the result is continuous coordinates, not wrapped ones.
+    ///
+    /// # Errors
+    ///
+    /// [`MolRsError::Validation`] if `xyz` is not `(n_atoms, 3)`.
+    pub fn make_whole(&self, simbox: &SimBox, xyz: Fnx3View<'_>) -> Result<Fnx3, MolRsError> {
+        if xyz.nrows() != self.n || xyz.ncols() != 3 {
+            return Err(MolRsError::validation(format!(
+                "xyz has shape {:?}, expected ({}, 3)",
+                xyz.shape(),
+                self.n
+            )));
+        }
+        let mic = simbox.mic();
+        let mut out = xyz.to_owned();
+        let mut placed = vec![false; self.n];
+        let mut queue = VecDeque::new();
+        for start in 0..self.n {
+            if placed[start] {
+                continue;
+            }
+            placed[start] = true;
+            queue.push_back(start);
+            while let Some(current) = queue.pop_front() {
+                let here = [out[[current, 0]], out[[current, 1]], out[[current, 2]]];
+                for &next in &self.adj[current] {
+                    if placed[next] {
+                        continue;
+                    }
+                    placed[next] = true;
+                    let dr = mic.apply(std::array::from_fn(|d| out[[next, d]] - here[d]));
+                    for d in 0..3 {
+                        out[[next, d]] = here[d] + dr[d];
+                    }
+                    queue.push_back(next);
+                }
+            }
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------
@@ -1256,6 +1349,53 @@ mod tests {
         assert_eq!(
             (topo.n_atoms(), topo.n_bonds(), topo.n_components()),
             (7, 7, 1)
+        );
+    }
+
+    /// A branched chain: the side of a bond is everything past it, and
+    /// either end of the bond names its own side.
+    #[test]
+    fn side_is_every_atom_past_the_bond() {
+        // 0-1-2-3 with 4 hanging off 2.
+        let topo = bonded(5, &[[0, 1], [1, 2], [2, 3], [2, 4]]);
+        assert_eq!(topo.side(1, 2).unwrap(), vec![2, 3, 4]);
+        assert_eq!(topo.side(2, 1).unwrap(), vec![0, 1]);
+        assert_eq!(topo.side(2, 4).unwrap(), vec![4]);
+    }
+
+    #[test]
+    fn side_refuses_a_ring_bond_and_an_unbonded_pair() {
+        let topo = bonded(5, &[[0, 1], [1, 2], [2, 0], [2, 3]]);
+        assert!(topo.side(0, 1).is_err());
+        assert!(topo.side(0, 3).is_err());
+        assert!(topo.side(0, 9).is_err());
+        assert_eq!(topo.side(2, 3).unwrap(), vec![3]);
+    }
+
+    /// A chain wrapped across the faces of a 10 Å cell comes back as
+    /// unit steps from its first atom; a lone atom stays where it was.
+    #[test]
+    fn make_whole_joins_a_chain_split_by_the_cell() {
+        let simbox =
+            SimBox::new(crate::core::Cell::Lengths([10.0; 3]), [0.0; 3], [true; 3]).unwrap();
+        let topo = bonded(4, &[[0, 1], [1, 2]]);
+        let xyz = ndarray::array![
+            [9.5, 5.0, 9.9],
+            [0.5, 5.0, 9.9],
+            [1.5, 5.0, 0.4],
+            [3.0, 3.0, 3.0],
+        ];
+        let whole = topo.make_whole(&simbox, xyz.view()).unwrap();
+        let expected = ndarray::array![
+            [9.5, 5.0, 9.9],
+            [10.5, 5.0, 9.9],
+            [11.5, 5.0, 10.4],
+            [3.0, 3.0, 3.0],
+        ];
+        assert!((&whole - &expected).iter().all(|d| d.abs() < 1e-12));
+        assert!(
+            topo.make_whole(&simbox, xyz.slice(ndarray::s![..3, ..]))
+                .is_err()
         );
     }
 }

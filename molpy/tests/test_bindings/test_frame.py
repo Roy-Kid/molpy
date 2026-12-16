@@ -1001,3 +1001,22 @@ class TestTopology:
         with pytest.raises(IndexError):
             topo.del_bonds([0, 3])
         assert (topo.n_atoms, topo.n_bonds) == (5, 3)
+
+    def test_side_is_the_atoms_past_a_bond(self):
+        topo = mp.core.Topology.from_frame(self._chain_frame())
+        np.testing.assert_array_equal(topo.side(1, 2), [2, 3])
+        np.testing.assert_array_equal(topo.side(2, 1), [0, 1])
+        with pytest.raises(ValueError, match="not bonded"):
+            topo.side(0, 2)
+
+    def test_make_whole_joins_a_chain_across_the_cell(self):
+        topo = mp.core.Topology.from_frame(self._chain_frame())
+        box = mp.Box.cube(10.0)
+        xyz = np.array(
+            [[9.0, 5, 5], [0.0, 5, 5], [1.0, 5, 5], [2.0, 5, 5], [7.0, 7, 7]]
+        )
+        whole = topo.make_whole(box, xyz)
+        np.testing.assert_allclose(whole[:4, 0], [9.0, 10.0, 11.0, 12.0])
+        np.testing.assert_allclose(whole[4], [7.0, 7, 7])
+        with pytest.raises(ValueError, match="shape"):
+            topo.make_whole(box, xyz[:3])
